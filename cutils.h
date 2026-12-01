@@ -29,11 +29,29 @@
 #include <string.h>
 #include <inttypes.h>
 
+#if defined(__GNUC__) || defined(__clang__)
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
 #define force_inline inline __attribute__((always_inline))
 #define no_inline __attribute__((noinline))
 #define __maybe_unused __attribute__((unused))
+#define PACKED __attribute__((packed))
+#define PRINTF_LIKE(f, a) __attribute__((format(printf, f, a)))
+#else
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#define likely(x)       (x)
+#define unlikely(x)     (x)
+#define force_inline inline
+#define no_inline
+#define __maybe_unused
+#define PACKED
+#define PRINTF_LIKE(f, a)
+#ifndef __attribute__
+#define __attribute__(x)
+#endif
+#endif
 
 #define xglue(x, y) x ## y
 #define glue(x, y) xglue(x, y)
@@ -128,36 +146,98 @@ static inline int64_t min_int64(int64_t a, int64_t b)
 /* WARNING: undefined if a = 0 */
 static inline int clz32(unsigned int a)
 {
+#if defined(__GNUC__) || defined(__clang__)
     return __builtin_clz(a);
+#elif defined(_MSC_VER)
+    unsigned long index;
+    _BitScanReverse(&index, a);
+    return 31 - (int)index;
+#else
+    int n = 0;
+    while ((a & 0x80000000U) == 0) {
+        a <<= 1;
+        n++;
+    }
+    return n;
+#endif
 }
 
 /* WARNING: undefined if a = 0 */
 static inline int clz64(uint64_t a)
 {
+#if defined(__GNUC__) || defined(__clang__)
     return __builtin_clzll(a);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long index;
+    _BitScanReverse64(&index, a);
+    return 63 - (int)index;
+#elif defined(_MSC_VER)
+    uint32_t hi = (uint32_t)(a >> 32);
+    if (hi != 0)
+        return clz32(hi);
+    return 32 + clz32((uint32_t)a);
+#else
+    int n = 0;
+    while ((a & 0x8000000000000000ULL) == 0) {
+        a <<= 1;
+        n++;
+    }
+    return n;
+#endif
 }
 
 /* WARNING: undefined if a = 0 */
 static inline int ctz32(unsigned int a)
 {
+#if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctz(a);
+#elif defined(_MSC_VER)
+    unsigned long index;
+    _BitScanForward(&index, a);
+    return (int)index;
+#else
+    int n = 0;
+    while ((a & 1U) == 0) {
+        a >>= 1;
+        n++;
+    }
+    return n;
+#endif
 }
 
 /* WARNING: undefined if a = 0 */
 static inline int ctz64(uint64_t a)
 {
+#if defined(__GNUC__) || defined(__clang__)
     return __builtin_ctzll(a);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long index;
+    _BitScanForward64(&index, a);
+    return (int)index;
+#elif defined(_MSC_VER)
+    uint32_t lo = (uint32_t)a;
+    if (lo != 0)
+        return ctz32(lo);
+    return 32 + ctz32((uint32_t)(a >> 32));
+#else
+    int n = 0;
+    while ((a & 1ULL) == 0) {
+        a >>= 1;
+        n++;
+    }
+    return n;
+#endif
 }
 
-struct __attribute__((packed)) packed_u64 {
+struct PACKED packed_u64 {
     uint64_t v;
 };
 
-struct __attribute__((packed)) packed_u32 {
+struct PACKED packed_u32 {
     uint32_t v;
 };
 
-struct __attribute__((packed)) packed_u16 {
+struct PACKED packed_u16 {
     uint16_t v;
 };
 
@@ -282,7 +362,7 @@ static inline int dbuf_put_u64(DynBuf *s, uint64_t val)
 {
     return dbuf_put(s, (uint8_t *)&val, 8);
 }
-int __attribute__((format(printf, 2, 3))) dbuf_printf(DynBuf *s,
+int PRINTF_LIKE(2, 3) dbuf_printf(DynBuf *s,
                                                       const char *fmt, ...);
 void dbuf_free(DynBuf *s);
 static inline BOOL dbuf_error(DynBuf *s) {
