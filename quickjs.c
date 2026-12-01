@@ -28,7 +28,12 @@
 #include <inttypes.h>
 #include <string.h>
 #include <assert.h>
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <windows.h>
+#else
 #include <sys/time.h>
+#endif
 #include <time.h>
 #include <fenv.h>
 #include <math.h>
@@ -40,6 +45,49 @@
 #include <malloc_np.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef CLOCK_REALTIME
+#define CLOCK_REALTIME 0
+#endif
+
+static int qjs_gettimeofday(struct timeval *tv)
+{
+    FILETIME ft;
+    ULARGE_INTEGER uli;
+    /* Number of 100-ns intervals between 1601-01-01 and 1970-01-01. */
+    const uint64_t EPOCH_DIFFERENCE = 116444736000000000ULL;
+
+    GetSystemTimeAsFileTime(&ft);
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+
+    uint64_t ticks = uli.QuadPart - EPOCH_DIFFERENCE;
+    tv->tv_sec = (long)(ticks / 10000000ULL);
+    tv->tv_usec = (long)((ticks % 10000000ULL) / 10ULL);
+    return 0;
+}
+
+static int qjs_clock_gettime(int clk_id, struct timespec *ts)
+{
+    (void)clk_id;
+    FILETIME ft;
+    ULARGE_INTEGER uli;
+    const uint64_t EPOCH_DIFFERENCE = 116444736000000000ULL;
+
+    GetSystemTimeAsFileTime(&ft);
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+
+    uint64_t ticks = uli.QuadPart - EPOCH_DIFFERENCE;
+    ts->tv_sec = (time_t)(ticks / 10000000ULL);
+    ts->tv_nsec = (long)((ticks % 10000000ULL) * 100ULL);
+    return 0;
+}
+#else
+#define qjs_gettimeofday(tv) gettimeofday((tv), NULL)
+#define qjs_clock_gettime(id, ts) clock_gettime((id), (ts))
+#endif
+
 #include "cutils.h"
 #include "list.h"
 #include "quickjs.h"
@@ -47,9 +95,19 @@
 #include "libunicode.h"
 #include "dtoa.h"
 
+#ifndef CONFIG_VERSION
+#define CONFIG_VERSION "2026-06-04"
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define QJS_UNUSED __attribute__((unused))
+#else
+#define QJS_UNUSED
+#endif
+
 #define OPTIMIZE         1
 #define SHORT_OPCODES    1
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(_MSC_VER)
 #define DIRECT_DISPATCH  0
 #else
 #define DIRECT_DISPATCH  1
@@ -68,7 +126,7 @@
 
 /* define to include Atomics.* operations which depend on the OS
    threads */
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && !defined(_WIN32)
 #define CONFIG_ATOMICS
 #endif
 
@@ -22097,8 +22155,8 @@ static void free_token(JSParseState *s, JSToken *token)
     }
 }
 
-static void __attribute((unused)) dump_token(JSParseState *s,
-                                             const JSToken *token)
+static void QJS_UNUSED dump_token(JSParseState *s,
+                                  const JSToken *token)
 {
     switch(token->val) {
     case TOK_NUMBER:
@@ -47146,7 +47204,7 @@ static uint64_t xorshift64star(uint64_t *pstate)
 static void js_random_init(JSContext *ctx)
 {
     struct timeval tv;
-    gettimeofday(&tv, NULL);
+    qjs_gettimeofday(&tv);
     ctx->random_state = ((int64_t)tv.tv_sec * 1000000) + tv.tv_usec;
     /* the state must be non zero */
     if (ctx->random_state == 0)
@@ -55169,7 +55227,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
 /* OS dependent: return the UTC time in ms since 1970. */
 static int64_t date_now(void) {
     struct timeval tv;
-    gettimeofday(&tv, NULL);
+    qjs_gettimeofday(&tv);
     return (int64_t)tv.tv_sec * 1000 + (tv.tv_usec / 1000);
 }
 
@@ -60699,7 +60757,7 @@ static JSValue js_atomics_wait(JSContext *ctx,
         ret = 0;
     } else {
         /* XXX: use clock monotonic */
-        clock_gettime(CLOCK_REALTIME, &ts);
+        qjs_clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += timeout / 1000;
         ts.tv_nsec += (timeout % 1000) * 1000000;
         if (ts.tv_nsec >= 1000000000) {

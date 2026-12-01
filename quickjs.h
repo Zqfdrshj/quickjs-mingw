@@ -53,7 +53,7 @@ typedef struct JSClass JSClass;
 typedef uint32_t JSClassID;
 typedef uint32_t JSAtom;
 
-#if INTPTR_MAX >= INT64_MAX
+#if (defined(INTPTR_MAX) && (INTPTR_MAX >= INT64_MAX)) || defined(_WIN64) || defined(_M_X64)
 #define JS_PTR64
 #define JS_PTR64_DEF(a) a
 #else
