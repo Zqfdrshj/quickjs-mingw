@@ -388,7 +388,16 @@ void JS_FreeContext(JSContext *s);
 JSContext *JS_DupContext(JSContext *ctx);
 void *JS_GetContextOpaque(JSContext *ctx);
 void JS_SetContextOpaque(JSContext *ctx, void *opaque);
+/* Block JS-originated string compilation, not trusted host JS_Eval calls. */
+void JS_SetStringCompilationAllowed(JSContext *ctx, int allowed);
 JSRuntime *JS_GetRuntime(JSContext *ctx);
+/* Borrowed realm of the nearest executing bytecode frame, or NULL. */
+JSContext *JS_GetActiveScriptContext(JSContext *ctx);
+/* Optional host authorization of bytecode entry; no script execution in guard. */
+typedef JS_BOOL JSBytecodeRealmGuard(JSContext *caller, JSContext *target, void *opaque);
+void JS_SetBytecodeRealmGuard(JSRuntime *rt, JSBytecodeRealmGuard *guard, void *opaque);
+/* Borrowed callable realm (bound/proxy target resolved); NULL on exception. */
+JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj);
 void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj);
 JSValue JS_GetClassProto(JSContext *ctx, JSClassID class_id);
 
@@ -965,6 +974,9 @@ JSValue JS_GetModuleNamespace(JSContext *ctx, JSModuleDef *m);
 typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv);
 
+/* Host extension: permanently disable and discard queued jobs for this realm.
+   Caller must retain its context reference throughout the call. */
+void JS_DisableContextJobs(JSContext *ctx);
 JS_BOOL JS_IsJobPending(JSRuntime *rt);
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
 

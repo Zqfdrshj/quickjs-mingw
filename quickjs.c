@@ -330,6 +330,9 @@ struct JSRuntime {
 
     struct JSStackFrame *current_stack_frame;
 
+    JSContext *job_entry_realm; /* borrowed for the duration of a queued job */
+    JSBytecodeRealmGuard *bytecode_realm_guard;
+    void *bytecode_realm_opaque;
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
 
@@ -526,6 +529,8 @@ struct JSContext {
     int interrupt_counter;
 
     struct list_head loaded_modules; /* list of JSModuleDef.link */
+    BOOL jobs_disabled; /* embedding host has retired this realm */
+    BOOL string_compilation_disabled; /* embedding host's realm policy */
 
     /* if NULL, RegExp compilation is not supported */
     JSValue (*compile_regexp)(JSContext *ctx, JSValueConst pattern,
@@ -1855,6 +1860,8 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
     JSJobEntry *e;
     int i;
 
+    if (ctx->jobs_disabled)
+        return 0;
     e = js_malloc(ctx, sizeof(*e) + argc * sizeof(JSValue));
     if (!e)
         return -1;
@@ -1866,6 +1873,24 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+void JS_DisableContextJobs(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el, *next;
+    ctx->jobs_disabled = TRUE;
+    list_for_each_safe(el, next, &rt->job_list) {
+        JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        int i;
+        if (e->realm != ctx)
+            continue;
+        list_del(&e->link);
+        for (i = 0; i < e->argc; i++)
+            JS_FreeValue(ctx, e->argv[i]);
+        js_free(ctx, e);
+        JS_FreeContext(ctx);
+    }
 }
 
 BOOL JS_IsJobPending(JSRuntime *rt)
@@ -1880,7 +1905,7 @@ BOOL JS_IsJobPending(JSRuntime *rt)
    absolete. */
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
-    JSContext *ctx;
+    JSContext *ctx, *previous_entry;
     JSJobEntry *e;
     JSValue res;
     int i, ret;
@@ -1895,7 +1920,10 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->realm;
+    previous_entry = rt->job_entry_realm;
+    rt->job_entry_realm = ctx;
     res = e->job_func(ctx, e->argc, (JSValueConst *)e->argv);
+    rt->job_entry_realm = previous_entry;
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -5465,6 +5493,7 @@ JSValue JS_NewCFunction2(JSContext *ctx, JSCFunction *func,
 
 typedef struct JSCFunctionDataRecord {
     JSCFunctionData *func;
+    JSContext *realm;
     uint8_t length;
     uint8_t data_len;
     uint16_t magic;
@@ -5480,6 +5509,7 @@ static void js_c_function_data_finalizer(JSRuntime *rt, JSValue val)
         for(i = 0; i < s->data_len; i++) {
             JS_FreeValueRT(rt, s->data[i]);
         }
+        JS_FreeContext(s->realm);
         js_free_rt(rt, s);
     }
 }
@@ -5491,6 +5521,7 @@ static void js_c_function_data_mark(JSRuntime *rt, JSValueConst val,
     int i;
 
     if (s) {
+        mark_func(rt, &s->realm->header);
         for(i = 0; i < s->data_len; i++) {
             JS_MarkValue(rt, s->data[i], mark_func);
         }
@@ -5516,7 +5547,7 @@ static JSValue js_c_function_data_call(JSContext *ctx, JSValueConst func_obj,
         arg_buf = argv;
     }
 
-    return s->func(ctx, this_val, argc, arg_buf, s->magic, s->data);
+    return s->func(s->realm, this_val, argc, arg_buf, s->magic, s->data);
 }
 
 JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
@@ -5537,6 +5568,7 @@ JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
         return JS_EXCEPTION;
     }
     s->func = func;
+    s->realm = JS_DupContext(ctx);
     s->length = length;
     s->data_len = data_len;
     s->magic = magic;
@@ -16872,6 +16904,27 @@ typedef enum {
 #define FUNC_RET_INITIAL_YIELD 3
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+void JS_SetBytecodeRealmGuard(JSRuntime *rt, JSBytecodeRealmGuard *guard, void *opaque)
+{
+    rt->bytecode_realm_guard = guard;
+    rt->bytecode_realm_opaque = opaque;
+}
+
+static BOOL js_authorize_bytecode(JSContext *entry, JSContext *target)
+{
+    JSRuntime *rt = entry->rt;
+    JSContext *caller;
+    if (!rt->bytecode_realm_guard)
+        return TRUE;
+    caller = JS_GetActiveScriptContext(entry);
+    if (!caller)
+        caller = rt->job_entry_realm ? rt->job_entry_realm : entry;
+    if (rt->bytecode_realm_guard(caller, target, rt->bytecode_realm_opaque))
+        return TRUE;
+    JS_ThrowTypeError(caller, "Foreign or retired script realm");
+    return FALSE;
+}
+
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValue *argv, int flags)
@@ -16920,6 +16973,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             p = JS_VALUE_GET_OBJ(sf->cur_func);
             b = p->u.func.function_bytecode;
             ctx = b->realm;
+            if (!js_authorize_bytecode(caller_ctx, ctx))
+                return JS_EXCEPTION;
             var_refs = p->u.func.var_refs;
             local_buf = arg_buf = sf->arg_buf;
             var_buf = sf->var_buf;
@@ -16938,6 +16993,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
     p = JS_VALUE_GET_OBJ(func_obj);
+    if (js_class_has_bytecode(p->class_id) &&
+        !js_authorize_bytecode(caller_ctx, p->u.func.function_bytecode->realm))
+        return JS_EXCEPTION;
     if (unlikely(p->class_id != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;
         call_func = rt->class_array[p->class_id].call;
@@ -19533,9 +19591,26 @@ static JSValue JS_CallFree(JSContext *ctx, JSValue func_obj, JSValueConst this_o
     return res;
 }
 
+/* Security-sensitive host boundaries must not infer the caller from
+   a borrowed C builtin's creation realm. Native frames do not establish
+   script authority. This is the current executing bytecode realm, not
+   the HTML incumbent settings object algorithm. */
+JSContext *JS_GetActiveScriptContext(JSContext *ctx)
+{
+    JSStackFrame *sf;
+    for (sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        if (JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT) {
+            JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+            if (js_class_has_bytecode(p->class_id))
+                return p->u.func.function_bytecode->realm;
+        }
+    }
+    return NULL;
+}
+
 /* warning: the refcount of the context is not incremented. Return
    NULL in case of exception (case of revoked proxy only) */
-static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
+JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
 {
     JSObject *p;
     JSContext *realm;
@@ -19546,6 +19621,12 @@ static JSContext *JS_GetFunctionRealm(JSContext *ctx, JSValueConst func_obj)
     switch(p->class_id) {
     case JS_CLASS_C_FUNCTION:
         realm = p->u.cfunc.realm;
+        break;
+    case JS_CLASS_C_FUNCTION_DATA:
+        {
+            JSCFunctionDataRecord *data = p->u.c_function_data_record;
+            realm = data ? data->realm : ctx;
+        }
         break;
     case JS_CLASS_BYTECODE_FUNCTION:
     case JS_CLASS_GENERATOR_FUNCTION:
@@ -36012,6 +36093,21 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     return ret;
 }
 
+void JS_SetStringCompilationAllowed(JSContext *ctx, int allowed)
+{
+    ctx->string_compilation_disabled = !allowed;
+}
+
+static JSValue throw_string_compilation_error(JSContext *ctx, const char *fmt, ...)
+{
+    JSValue result;
+    va_list ap;
+    va_start(ap, fmt);
+    result = JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+    return result;
+}
+
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
@@ -36021,6 +36117,8 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 
     if (!JS_IsString(val))
         return JS_DupValue(ctx, val);
+    if (ctx->string_compilation_disabled)
+        return throw_string_compilation_error(ctx, "String compilation blocked by host policy");
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
@@ -49450,6 +49548,7 @@ typedef struct JSPromiseFunctionData {
 
 typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
+    JSContext *registration_realm; /* retained, traced; not the resolver realm */
     JSValue resolving_funcs[2];
     JSValue handler;
 } JSPromiseReactionData;
@@ -49479,6 +49578,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeContext(rd->registration_realm);
     js_free_rt(rt, rd);
 }
 
@@ -49562,7 +49662,7 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = JS_NewBool(ctx, is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        JS_EnqueueJob(rd->registration_realm, promise_reaction_job, 5, args);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -49763,6 +49863,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            mark_func(rt, &rd->registration_realm->header);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -50283,6 +50384,8 @@ static __exception int perform_promise_then(JSContext *ctx,
     JSPromiseReactionData *rd_array[2], *rd;
     int i, j;
 
+    if (!js_authorize_bytecode(ctx, ctx))
+        return -1;
     rd_array[0] = NULL;
     rd_array[1] = NULL;
     for(i = 0; i < 2; i++) {
@@ -50293,6 +50396,7 @@ static __exception int perform_promise_then(JSContext *ctx,
                 promise_reaction_data_free(ctx->rt, rd_array[0]);
             return -1;
         }
+        rd->registration_realm = JS_DupContext(ctx);
         for(j = 0; j < 2; j++)
             rd->resolving_funcs[j] = JS_DupValue(ctx, cap_resolving_funcs[j]);
         handler = resolve_reject[i];
@@ -50321,7 +50425,7 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = JS_NewBool(ctx, i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        JS_EnqueueJob(rd->registration_realm, promise_reaction_job, 5, args);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
@@ -50336,6 +50440,8 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
     JSPromiseData *s;
     int i, ret;
 
+    if (!js_authorize_bytecode(ctx, ctx))
+        return JS_EXCEPTION;
     s = JS_GetOpaque2(ctx, this_val, JS_CLASS_PROMISE);
     if (!s)
         return JS_EXCEPTION;
